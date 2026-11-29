@@ -9,6 +9,7 @@ import type {
 } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   connectedConnectionIntentInteraction,
   issueThreadInteractionFixtureMeta,
@@ -35,6 +36,7 @@ const routedCredentialRender = vi.hoisted(() => vi.fn());
 const setupOptionsMock = vi.hoisted(() => vi.fn());
 const completeMock = vi.hoisted(() => vi.fn());
 const declineMock = vi.hoisted(() => vi.fn());
+const withdrawMock = vi.hoisted(() => vi.fn());
 const setPhaseMock = vi.hoisted(() => vi.fn());
 const getAgentMock = vi.hoisted(() => vi.fn());
 const updateAgentMock = vi.hoisted(() => vi.fn());
@@ -58,6 +60,7 @@ vi.mock("@/api/connection-intents", () => ({
     setupOptions: (...args: unknown[]) => setupOptionsMock(...args),
     complete: (...args: unknown[]) => completeMock(...args),
     decline: (...args: unknown[]) => declineMock(...args),
+    withdraw: (...args: unknown[]) => withdrawMock(...args),
     setPhase: (...args: unknown[]) => setPhaseMock(...args),
   },
 }));
@@ -216,6 +219,7 @@ beforeEach(() => {
   setupOptionsMock.mockReset();
   completeMock.mockReset();
   declineMock.mockReset();
+  withdrawMock.mockReset();
   setPhaseMock.mockReset();
   setupOptionsMock.mockResolvedValue({
     requestedAgentId:
@@ -545,6 +549,48 @@ describe("ConnectionIntentInteractionBody dialog behavior", () => {
 
 describe("AI repair inside the card", () => {
   const interaction: ConnectionIntentInteraction = { ...pendingConnectionIntentInteraction, payload: { ...pendingConnectionIntentInteraction.payload, purpose: "ai" } };
+  it("withdraws the confirmed request and refreshes Inbox", async () => {
+    const withdrawn = { ...interaction, status: "cancelled" };
+    withdrawMock.mockResolvedValue(withdrawn);
+    renderBody(interaction);
+    const interactionsKey = queryKeys.issues.interactions(interaction.issueId);
+    const inboxKey = [...queryKeys.attention(interaction.companyId), "coordinator", "pending"];
+    queryClient.setQueryData(interactionsKey, [interaction]);
+    queryClient.setQueryData(inboxKey, []);
+
+    await act(() => button("Close")!.click());
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Close connection request?");
+    await act(() => button("Cancel")!.click());
+    expect(withdrawMock).not.toHaveBeenCalled();
+
+    await act(() => button("Close")!.click());
+    await act(() => button("Close request")!.click());
+    await waitForAssertion(() => {
+      expect(queryClient.getQueryData(interactionsKey)).toEqual([withdrawn]);
+      expect(queryClient.getQueryState(inboxKey)?.isInvalidated).toBe(true);
+    });
+    expect(withdrawMock).toHaveBeenCalledExactlyOnceWith(interaction.issueId, interaction.id);
+    expect(completeMock).not.toHaveBeenCalled();
+    expect(declineMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the close action available when the withdrawal fails", async () => {
+    withdrawMock.mockRejectedValue(new Error("Withdrawal failed"));
+    renderBody(interaction);
+    await act(() => button("Close")!.click());
+    await act(() => button("Close request")!.click());
+    await waitForAssertion(() => {
+      expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("Couldn’t close this request.");
+      expect(button("Close request")?.disabled).toBe(false);
+    });
+  });
+
+  it("limits closing the request to the addressed user", async () => {
+    renderBody(interaction, "another-user");
+    await flush();
+    expect(button("Close")).toBeUndefined();
+  });
+
   const connection = { id: "selected-account", name: "My Codex account", provider: "openai", method: "api_key", ownership: "personal", ownerName: "Dotta", status: "revoked" };
   it.each(["openrouter", "bedrock", "gateway"] as const)("retains the selected %s route through task-card account repair", async kind => {
     const routing = kind === "bedrock"

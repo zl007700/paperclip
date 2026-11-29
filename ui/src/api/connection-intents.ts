@@ -23,6 +23,11 @@ export const connectionIntentsApi = {
       `/connection-intents/${interactionId}/complete`,
       { connectionId },
     ),
+  withdraw: (issueId: string, interactionId: string) =>
+    api.post<ConnectionIntentInteraction>(
+      `/issues/${issueId}/interactions/${interactionId}/withdraw`,
+      {},
+    ),
   decline: (interactionId: string, reason?: string) =>
     api.post<ConnectionIntentInteraction>(
       `/connection-intents/${interactionId}/decline`,

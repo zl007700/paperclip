@@ -20,7 +20,18 @@ import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { defaultAiConnectionName } from "@/components/ai-connections/model";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   Dialog,
   DialogContent,
@@ -55,6 +66,7 @@ export function ConnectionIntentInteractionBody({
   renderSetup,
 }: ConnectionIntentInteractionBodyProps) {
   const [open, setOpen] = useState(false);
+  const [closeRequestOpen, setCloseRequestOpen] = useState(false);
   const [adoptionConnectionId, setAdoptionConnectionId] = useState<string | null>(null);
   const focusTargetRef = useRef<HTMLDivElement>(null);
   const setupGeneration = useRef(0);
@@ -167,6 +179,18 @@ export function ConnectionIntentInteractionBody({
     onSuccess: async (updatedInteraction) => {
       await invalidateTask(updatedInteraction);
       setOpen(false);
+      returnFocusToCard();
+    },
+  });
+  const closeRequestMutation = useMutation({
+    mutationFn: () => connectionIntentsApi.withdraw(interaction.issueId, interaction.id),
+    onSuccess: async (updatedInteraction) => {
+      setCloseRequestOpen(false);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: queryKeys.attention(interaction.companyId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(interaction.companyId) }),
+      ]);
       returnFocusToCard();
     },
   });
@@ -515,7 +539,43 @@ export function ConnectionIntentInteractionBody({
           declining={declineMutation.isPending}
         /> : <DecisionCardFooter leading={footerSlot} className="mt-4">
           <div className={footerSlot ? "flex flex-wrap items-center justify-end gap-2" : "mt-4 flex flex-wrap justify-end gap-2"}>
-            {!isAi && <Button
+            {isAi ? <AlertDialog
+              open={closeRequestOpen}
+              onOpenChange={(nextOpen) => {
+                if (closeRequestMutation.isPending) return;
+                closeRequestMutation.reset();
+                setCloseRequestOpen(nextOpen);
+              }}
+            >
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={open || closeRequestMutation.isPending || completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending}
+                >
+                  Close
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Close connection request?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    If this connection is already fixed or no longer needed, close the request to remove it from Inbox. The request stays in the task history.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                {closeRequestMutation.isError && (
+                  <p className="text-sm text-destructive" role="alert">
+                    Couldn’t close this request. Refresh the page and try again.
+                  </p>
+                )}
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={closeRequestMutation.isPending}>Cancel</AlertDialogCancel>
+                  <Button type="button" disabled={closeRequestMutation.isPending} onClick={() => closeRequestMutation.mutate()}>
+                    {closeRequestMutation.isPending ? "Closing…" : "Close request"}
+                  </Button>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog> : <Button
               type="button"
               variant="ghost"
               disabled={declineMutation.isPending || completeMutation.isPending || authorizing}
@@ -523,7 +583,7 @@ export function ConnectionIntentInteractionBody({
             >
               Not now
             </Button>}
-            {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
+            {isAi ? <Button type="button" disabled={closeRequestMutation.isPending || completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
               <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
             </Button> : <Dialog open={open} onOpenChange={setOpen}>
               <DialogTrigger asChild>
