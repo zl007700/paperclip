@@ -6,7 +6,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { hasUnrestoredRemoteWorkspace, preserveLegacyWorkspaceRestoreSources, type LegacyWorkspaceRestoreSource } from "./legacy-workspace-restore-recovery.js";
 import { isPreDispatchReviewWaitVerified } from "./pre-dispatch-review-wait.js";
-import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { isPreDispatchExecutionWaitVerified, isSuppressedLegacyDispositionRepairVerified } from "./pre-dispatch-execution-wait.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
@@ -102,7 +102,8 @@ export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run
   if (await isInterruptedNativePreparation(db, run)) return false;
   return await hasUnrestoredRemoteWorkspace(db, run) ||
     (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
-      && !(await isPreDispatchExecutionWaitVerified(db, run)));
+      && !(await isPreDispatchExecutionWaitVerified(db, run))
+      && !(await isSuppressedLegacyDispositionRepairVerified(db, run)));
 }
 
 /** Persist the failed legacy run, owned lock release and operator decision together. */
@@ -440,10 +441,11 @@ export async function settleCancelledLegacyPreparation(
     const [run] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, input.run.companyId))).for("update");
     const recovery = run?.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-    // Only a requested Stop qualifies, and only while it is still classified as
-    // an unknown outcome: existing wait or bootstrap receipts already decide it.
+    // A requested Stop or the pre-dispatch disposition repair guard can
+    // leave a false incident while the executor is still releasing resources.
     if (!task || !run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt
-        || readRunCancellation(run.resultJson)?.expected !== true || recovery !== undefined
+        || (readRunCancellation(run.resultJson)?.expected !== true &&
+          !await isSuppressedLegacyDispositionRepairVerified(tx as unknown as Db, run)) || recovery !== undefined
         || !legacyExecutionNeedsReconciliation(run)
         || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
         || run.nativeIssueId || run.nativeSessionId

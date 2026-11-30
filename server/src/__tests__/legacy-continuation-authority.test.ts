@@ -8,6 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { LEGACY_DISPOSITION_REPAIR_SUPPRESSED } from "../services/pre-dispatch-execution-wait.js";
 
 describe("legacy continuation persisted authority", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -133,6 +134,39 @@ describe("legacy continuation persisted authority", () => {
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(true);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
   });
+  it.each(["none", "provider event", "dispatch claim", "unfinished local lease", "remote lease"] as const)(
+    "treats a suppressed legacy repair with %s as a recorded admission refusal only when safe",
+    async evidence => {
+      const f = await fixture({ legacyDispositionEpisode: { id: randomUUID(), attempt: 1, maxAttempts: 2 } });
+      const [run] = await db.update(heartbeatRuns).set({
+        status: "running", startedAt: new Date(), executionStage: "preparing",
+        controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(Date.now() + 30_000),
+        ...(evidence === "dispatch claim" ? { usageJson: { budgetDispatch: { reservationId: randomUUID() } } } : {}),
+      }).where(eq(heartbeatRuns.id, f.runId)).returning();
+      if (evidence === "provider event") {
+        await db.insert(heartbeatRunEvents).values({
+          companyId: f.companyId, runId: run.id, agentId: f.agentId, seq: 1, eventType: "adapter.invoke",
+        });
+      }
+      if (evidence === "unfinished local lease" || evidence === "remote lease") {
+        await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
+          provider: evidence === "remote lease" ? "daytona" : "local", status: "active" });
+      }
+      const cancelled = (await terminalizeLegacyExecution({
+        db, run, status: "cancelled", fromStatuses: ["running"], reconcileIfNeeded: true,
+        patch: { finishedAt: new Date(), errorCode: LEGACY_DISPOSITION_REPAIR_SUPPRESSED },
+      }))!;
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, cancelled)).toBe(evidence !== "none");
+      const hold = await getExecutionBlocker(db, f.companyId, f.issueId);
+      if (evidence === "none") {
+        expect(hold).toBeNull();
+        expect(await f.actions()).toHaveLength(0);
+      } else {
+        expect(hold?.runId).toBe(run.id);
+      }
+    },
+  );
+
   it.each([1, 2, 3, 4, 5])("deduplicates concurrent replay with stale prose-derived liveness (%s)", async () => {
     const f = await fixture();
     const recovery = f.createRecovery();

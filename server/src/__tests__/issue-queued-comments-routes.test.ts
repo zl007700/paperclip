@@ -31,6 +31,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { LEGACY_DISPOSITION_REPAIR_SUPPRESSED } from "../services/pre-dispatch-execution-wait.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
@@ -757,6 +758,77 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     });
     return { ...seeded, interactionId, staleWakeId, deliveringRunId };
   }
+
+  it.each(["send", "retry"] as const)("can %s after a historical repair was suppressed before dispatch", async action => {
+    const review = deliveredReceiptCases[2];
+    const seeded = await seedDeliveredReceipt(review, null);
+    const feedback = "Keep the original layout and revise the title.";
+    const responseContext = {
+      issueId: seeded.issueId, interactionId: seeded.interactionId,
+      interactionKind: review.kind, interactionStatus: review.status,
+      paperclipAgentMessage: { text: feedback, source: "interaction_rejection" },
+    };
+    await db.update(issueThreadInteractions).set({ result: { ...review.result, reason: feedback } })
+      .where(eq(issueThreadInteractions.id, seeded.interactionId));
+    await db.update(agentWakeupRequests).set({ payload: {
+      ...responseContext, mutation: "interaction", _paperclipWakeContext: responseContext,
+    } }).where(eq(agentWakeupRequests.id, seeded.staleWakeId));
+    await db.update(agents).set({ adapterType: "codex_local", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, seeded.agentId));
+    await db.update(heartbeatRuns).set({
+      status: "cancelled", runtimeMode: "legacy", finishedAt: new Date(), executionStage: "settled",
+      errorCode: LEGACY_DISPOSITION_REPAIR_SUPPRESSED,
+      contextSnapshot: { issueId: seeded.issueId, legacyDispositionEpisode: { id: randomUUID(), attempt: 1, maxAttempts: 2 } },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.insert(environmentLeases).values({
+      companyId: seeded.companyId, heartbeatRunId: seeded.runId, provider: "local",
+      status: "expired", releasedAt: new Date(),
+    });
+    await db.update(issues).set({ status: "blocked", executionRunId: null }).where(eq(issues.id, seeded.issueId));
+    await db.insert(issueRecoveryActions).values({
+      companyId: seeded.companyId, sourceIssueId: seeded.issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${seeded.runId}`, ownerType: "board", status: "resolved",
+      outcome: "blocked", nextAction: "Reconcile", evidence: { runId: seeded.runId, automaticRecovery: { replay: "blocked" } },
+    });
+    // Keep the successor queued so this route test can inspect the persisted
+    // dispatch and claim its identity without making a paid provider call.
+    await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
+
+    const client = app(seeded.companyId);
+    if (action === "retry") {
+      const route = `/api/issues/${seeded.issueId}/retry`;
+      const input = { idempotencyKey: randomUUID(), observedRunId: seeded.runId };
+      const retry = await request(client).post(route).send(input).expect(202);
+      await vi.waitFor(async () => {
+        const [receipt] = await db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, retry.body.requestId));
+        expect(receipt).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+      });
+      const repeat = await request(client).post(route).send(input);
+      expect(repeat.body.requestId).toBe(retry.body.requestId);
+      const [feedbackReceipt] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, seeded.staleWakeId));
+      expect(feedbackReceipt).toMatchObject({ status: "deferred_issue_execution", payload: responseContext });
+      return;
+    }
+    const route = `/api/issues/${seeded.issueId}/queued-comments`;
+    const queue = await request(client).get(route).expect(200);
+    expect(queue.body.entries).toMatchObject([{ source: { interactionId: seeded.interactionId } }]);
+    const input = { queueId: seeded.staleWakeId, revision: queue.body.revision, targetRunId: null };
+    await request(client).post(`${route}/interrupt`).send(input).expect(200);
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.staleWakeId));
+    expect(receipt).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId!));
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: responseContext });
+    await expect(initializeRunIdentity(db, {
+      companyId: seeded.companyId, issueId: seeded.issueId, runId: run.id,
+      interactionId: seeded.interactionId, responsibleUserId: null, cause: "dispatch",
+    })).resolves.toMatchObject({ responsibleUserId: "queue-owner", cause: "queued_comment_interrupt" });
+    await request(client).post(`${route}/interrupt`).send(input).expect(409);
+    expect(await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'interactionId' = ${seeded.interactionId}`))
+      .toHaveLength(1);
+  });
 
   it.each(deliveredReceiptCases.flatMap(c => (["succeeded", "running"] as const).map(delivering => ({ ...c, delivering }))))(
     "clears a $kind $status receipt once a $delivering run already delivered it",

@@ -1605,6 +1605,10 @@ A continuation cancelled by the queued-run gate while waiting for review did not
 
 Other legacy queued-run gate cancellations also stay out of unknown-action reconciliation when the terminal run has no retained execution authority, session, workspace recovery, resources, or execution events. The same proof removes the effect of an old false recovery hold only for its exact company, task, and run; the audit row remains. Started or conflicting work retains its hold. Review waits retain their guarded Retry path. New work still passes the current approval, dependency, budget, pause, and ownership gates.
 
+An automatic legacy disposition repair can be claimed and prepared before the task records a decision that makes the repair unnecessary. If the pre-dispatch guard then cancels it, Paperclip checks the saved suppression reason, provider dispatch claims and events, and resource cleanup before deciding whether a stop or recovery hold is needed. This also applies to holds saved by earlier releases. Real provider activity, unfinished local leases, remote leases, and required workspace recovery keep their existing gates.
+
+Sending a queued review response uses the original typed interaction and its resolution. Dispatch checks the consumed queue receipt and the clicking user's authority against the same company, task, agent, successor run, and saved response. The review keeps its original author and feedback. A second click cannot consume the same response again.
+
 A successful connected run can still have newer admitted input waiting behind it.
 Task Retry resumes that input's existing durable chat receipt through the inbound
 owner, instead of replaying the successful run as a failed attempt. The original

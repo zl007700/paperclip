@@ -1,3 +1,4 @@
+import { LEGACY_DISPOSITION_REPAIR_SUPPRESSED } from "./pre-dispatch-execution-wait.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
@@ -2914,7 +2915,7 @@ export function heartbeatService(
         const repairBlock = await recovery.legacyRepairDispatchBlock(run.id);
         if (repairBlock) {
           const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+            finishedAt: new Date(), errorCode: LEGACY_DISPOSITION_REPAIR_SUPPRESSED,
             error: `Disposition repair suppressed: ${repairBlock}`,
           });
           if (cancelled.updated) {

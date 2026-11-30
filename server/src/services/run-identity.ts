@@ -13,6 +13,7 @@ import {
 import { conflict, forbidden } from "../errors.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
+import { queuedInteractionId } from "./queued-interaction-response.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 
@@ -48,10 +49,35 @@ export async function explicitOperatorRunIdentity(
   const actorId = marker && typeof marker === "object" && "actorId" in marker ? marker.actorId : null;
   const ids = queuedCommentIdsFromWakePayload(receipt?.payload);
   const deliveredIds = queuedCommentIdsFromRunContext(run.contextSnapshot);
-  if (typeof actorId !== "string" || !actorId || !ids.length ||
-      receipt?.payload?.issueId !== run.contextSnapshot?.issueId ||
-      !ids.every(id => deliveredIds.includes(id)) ||
+  const issueId = run.contextSnapshot?.issueId;
+  if (typeof actorId !== "string" || !actorId || typeof issueId !== "string" || !isUuidLike(issueId) ||
+      receipt?.payload?.issueId !== issueId || !ids.every(id => deliveredIds.includes(id)) ||
       request.requestedByActorType !== "user" || request.requestedByActorId !== actorId) {
+    throw forbidden("Queued-message interrupt authority is unavailable");
+  }
+
+  const interactionId = queuedInteractionId(receipt.payload);
+  if (interactionId) {
+    // A resolved card has its own immutable input. Validate both receipts
+    // against the same task and card without treating the card as a comment.
+    const [interaction] = await executor.select({
+      kind: issueThreadInteractions.kind,
+      status: issueThreadInteractions.status,
+    }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.id, interactionId),
+      eq(issueThreadInteractions.companyId, run.companyId),
+      eq(issueThreadInteractions.issueId, issueId),
+    )).limit(1);
+    if (!interaction || queuedInteractionId(request.payload) !== interactionId ||
+        request.payload?.issueId !== issueId ||
+        receipt.payload?.interactionKind !== interaction.kind || request.payload?.interactionKind !== interaction.kind ||
+        receipt.payload?.interactionStatus !== interaction.status || request.payload?.interactionStatus !== interaction.status ||
+        run.contextSnapshot?.interactionId !== interactionId ||
+        run.contextSnapshot?.interactionKind !== interaction.kind ||
+        run.contextSnapshot?.interactionStatus !== interaction.status) {
+      throw forbidden("Queued-message interrupt authority is unavailable");
+    }
+  } else if (!ids.length) {
     throw forbidden("Queued-message interrupt authority is unavailable");
   }
   return { actorId, cause: "queued_comment_interrupt" };
